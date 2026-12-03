@@ -323,32 +323,44 @@ describe('pool history', () => {
       initImmediate: false,
     });
     try {
-      const html = renderToStaticMarkup(
-        createElement(
-          I18nextProvider,
-          { i18n: localI18n },
-          createElement(QuotaPulse, {
-            pools,
-            samples,
-            ledgerStatus: 'ready',
-            nowMs: NOW,
-            resolvedTheme: 'dark',
-          })
-        )
-      );
+      const renderPulse = (ledgerSamples: QuotaLedgerSample[]) =>
+        renderToStaticMarkup(
+          createElement(
+            I18nextProvider,
+            { i18n: localI18n },
+            createElement(QuotaPulse, {
+              pools,
+              samples: ledgerSamples,
+              ledgerStatus: 'ready',
+              nowMs: NOW,
+              resolvedTheme: 'dark',
+            })
+          )
+        );
+      const html = renderPulse(samples);
       expect(html).toContain('95%');
       expect(html).toContain('/ 100% remaining');
       expect(html).toContain('~2.0% per hour');
       expect(html).toContain('aria-expanded="true"');
-      const historyPath =
-        html.match(/<svg viewBox="0 0 1000 300"[^>]*><path d="([^"]+)"/)?.[1] ?? '';
-      expect(historyPath).toContain(',3.0');
-      expect(historyPath).toContain(',9.0');
-      expect(historyPath).toContain(',15.0');
-      expect(historyPath).not.toContain(',180.0');
-      expect(historyPath).not.toContain(',240.0');
+      expect(html).toContain('Remaining quota over time: 95% of 100% now');
       expect(html).not.toContain('Monthly limit');
       expect(html).not.toContain('20.0% per hour');
+
+      const withChangedMonthly = samples.map((entry) =>
+        entry.window === 'monthly' ? { ...entry, remaining: Math.min(100, entry.remaining * 2) } : entry
+      );
+      expect(renderPulse(withChangedMonthly)).toBe(html);
+
+      const withFasterWeekly = samples.map((entry) =>
+        entry.window === 'weekly' && entry.at === NOW - 2 * HOUR
+          ? { ...entry, remaining: 100 }
+          : entry.window === 'weekly' && entry.at === NOW - 1 * HOUR
+            ? { ...entry, remaining: 98 }
+            : entry
+      );
+      const fasterHtml = renderPulse(withFasterWeekly);
+      expect(fasterHtml).toContain('~2.5% per hour');
+      expect(fasterHtml).not.toBe(html);
     } finally {
       Object.defineProperty(globalThis, 'window', {
         configurable: true,
@@ -409,10 +421,18 @@ describe('pool history', () => {
         })
       )
     );
-    expect(html.indexOf('5-hour limit')).toBeGreaterThan(-1);
-    expect(html.indexOf('Weekly limit')).toBeGreaterThan(-1);
-    expect(html.indexOf('5-hour limit')).toBeLessThan(html.indexOf('Weekly limit'));
-    expect(html.indexOf('80%')).toBeLessThan(html.indexOf('--'));
+    const visibleText = html.replace(/<[^>]+>/g, '\n');
+    const tokens = visibleText
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const fiveHourIndex = tokens.indexOf('5-hour limit');
+    const weeklyIndex = tokens.indexOf('Weekly limit');
+    expect(fiveHourIndex).toBeGreaterThan(-1);
+    expect(weeklyIndex).toBeGreaterThan(-1);
+    expect(fiveHourIndex).toBeLessThan(weeklyIndex);
+    expect(tokens[fiveHourIndex + 1]).toBe('80%');
+    expect(tokens[weeklyIndex + 1]).toBe('--');
   });
   test('sums credentials at each step, treats a passed reset as full and stale samples as gaps', () => {
     const samples = [sample('a', 3, 50), sample('b', 3, 20, NOW - 1.5 * HOUR), sample('a', 1, 40)];
