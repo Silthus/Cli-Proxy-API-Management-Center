@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createInstance, type TFunction } from 'i18next';
-import { I18nextProvider, initReactI18next } from 'react-i18next';
+import { I18nextProvider } from 'react-i18next';
 import enTranslations from '@/i18n/locales/en.json';
 import {
   averageDrain,
@@ -15,6 +15,8 @@ import {
 import { rateCeiling } from '@/features/quota/ledger/chartScale';
 import { backInMs, headlineLimitId, quotaLimits } from '@/features/quota/ledger/limits';
 import { buildPools } from '@/features/quota/ledger/pools';
+import { writeLedgerPreference } from '@/features/quota/ledger/preferences';
+import { QuotaLedger } from '@/features/quota/ledger/QuotaLedger';
 import { QuotaPulse } from '@/features/quota/ledger/QuotaPulse';
 
 const HOUR = 3_600_000;
@@ -302,9 +304,7 @@ describe('pool history', () => {
     expect(averageDrain(samples, filter, NOW, 6 * HOUR)).toBeCloseTo(2, 5);
 
     const previousWindow = globalThis.window;
-    const store = new Map<string, string>([
-      ['quotaPage.ledgerPreferences', JSON.stringify({ pulseExpanded: 'codex' })],
-    ]);
+    const store = new Map<string, string>();
     Object.defineProperty(globalThis, 'window', {
       configurable: true,
       value: {
@@ -315,8 +315,9 @@ describe('pool history', () => {
         },
       },
     });
+    writeLedgerPreference('pulseExpanded', 'codex');
     const localI18n = createInstance();
-    localI18n.use(initReactI18next).init({
+    localI18n.init({
       lng: 'en',
       resources: { en: { translation: enTranslations } },
       initImmediate: false,
@@ -339,8 +340,13 @@ describe('pool history', () => {
       expect(html).toContain('/ 100% remaining');
       expect(html).toContain('~2.0% per hour');
       expect(html).toContain('aria-expanded="true"');
-      expect(html).toContain('Remaining');
-      expect(html).toContain('Projected');
+      const historyPath =
+        html.match(/<svg viewBox="0 0 1000 300"[^>]*><path d="([^"]+)"/)?.[1] ?? '';
+      expect(historyPath).toContain(',3.0');
+      expect(historyPath).toContain(',9.0');
+      expect(historyPath).toContain(',15.0');
+      expect(historyPath).not.toContain(',180.0');
+      expect(historyPath).not.toContain(',240.0');
       expect(html).not.toContain('Monthly limit');
       expect(html).not.toContain('20.0% per hour');
     } finally {
@@ -349,6 +355,64 @@ describe('pool history', () => {
         value: previousWindow,
       });
     }
+  });
+
+  test('QuotaLedger orders a measurable fallback limit ahead of an unmeasurable preferred headline window', () => {
+    const localI18n = createInstance();
+    localI18n.init({
+      lng: 'en',
+      resources: { en: { translation: enTranslations } },
+      initImmediate: false,
+    });
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nextProvider,
+        { i18n: localI18n },
+        createElement(QuotaLedger, {
+          groups: [
+            {
+              provider: 'codex',
+              rows: [
+                {
+                  entry: {
+                    file: { name: 'codex-partial.json', provider: 'codex', type: 'codex' },
+                    type: 'codex',
+                  },
+                  quota: { status: 'success', windows: [] },
+                  limits: [
+                    {
+                      id: 'weekly',
+                      label: 'Weekly limit',
+                      remaining: null,
+                      resetAtMs: NOW + 6 * HOUR,
+                      periodHours: 168,
+                    },
+                    {
+                      id: 'five-hour',
+                      label: '5-hour limit',
+                      remaining: 80,
+                      resetAtMs: NOW + 2 * HOUR,
+                      periodHours: 5,
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+          nowMs: NOW,
+          showEmails: false,
+          canUseActions: false,
+          resettingName: null,
+          resolvedTheme: 'dark',
+          onRefresh: () => {},
+          onReset: () => {},
+        })
+      )
+    );
+    expect(html.indexOf('5-hour limit')).toBeGreaterThan(-1);
+    expect(html.indexOf('Weekly limit')).toBeGreaterThan(-1);
+    expect(html.indexOf('5-hour limit')).toBeLessThan(html.indexOf('Weekly limit'));
+    expect(html.indexOf('80%')).toBeLessThan(html.indexOf('--'));
   });
   test('sums credentials at each step, treats a passed reset as full and stale samples as gaps', () => {
     const samples = [sample('a', 3, 50), sample('b', 3, 20, NOW - 1.5 * HOUR), sample('a', 1, 40)];
