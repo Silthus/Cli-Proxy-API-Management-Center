@@ -1,5 +1,9 @@
 import { describe, expect, test } from 'bun:test';
-import type { TFunction } from 'i18next';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { createInstance, type TFunction } from 'i18next';
+import { I18nextProvider, initReactI18next } from 'react-i18next';
+import enTranslations from '@/i18n/locales/en.json';
 import {
   averageDrain,
   forecastPool,
@@ -11,6 +15,7 @@ import {
 import { rateCeiling } from '@/features/quota/ledger/chartScale';
 import { backInMs, headlineLimitId, quotaLimits } from '@/features/quota/ledger/limits';
 import { buildPools } from '@/features/quota/ledger/pools';
+import { QuotaPulse } from '@/features/quota/ledger/QuotaPulse';
 
 const HOUR = 3_600_000;
 const NOW = Date.parse('2099-01-05T12:00:00Z');
@@ -199,9 +204,152 @@ describe('quota pools', () => {
       ]);
     }
   });
+
+  test('falls back to the longest measurable window across later credentials when no preferred headline exists', () => {
+    const shortWindow = {
+      provider: 'codex' as const,
+      auth: 'codex-1-short.json',
+      limits: [
+        {
+          id: 'five-hour',
+          label: '5-hour limit',
+          remaining: 80,
+          resetAtMs: NOW + 2 * HOUR,
+          periodHours: 5,
+        },
+      ],
+    };
+    const longWindow = {
+      provider: 'codex' as const,
+      auth: 'codex-2-long.json',
+      limits: [
+        {
+          id: 'monthly',
+          label: 'Monthly limit',
+          remaining: 40,
+          resetAtMs: NOW + 20 * HOUR,
+          periodHours: 720,
+        },
+      ],
+    };
+
+    for (const credentials of [
+      [shortWindow, longWindow],
+      [longWindow, shortWindow],
+    ]) {
+      const [pool] = buildPools(['codex'], credentials, NOW);
+      expect(pool.headline).toMatchObject({
+        id: 'monthly',
+        label: 'Monthly limit',
+        remaining: 40,
+        capacity: 100,
+      });
+      expect(pool.others).toEqual([
+        expect.objectContaining({
+          id: 'five-hour',
+          remaining: 80,
+          capacity: 100,
+        }),
+      ]);
+    }
+  });
 });
 
 describe('pool history', () => {
+  test('QuotaPulse displays the stored weekly history and drain rate instead of monthly samples in a mixed Codex pool', () => {
+    const monthlyOnly = {
+      provider: 'codex' as const,
+      auth: 'codex-1-free.json',
+      limits: [
+        {
+          id: 'monthly',
+          label: 'Monthly limit',
+          remaining: 0,
+          resetAtMs: NOW + 4 * HOUR,
+          periodHours: 720,
+        },
+      ],
+    };
+    const weeklyAccount = {
+      provider: 'codex' as const,
+      auth: 'codex-2-promax.json',
+      limits: [
+        {
+          id: 'weekly',
+          label: 'Weekly limit',
+          remaining: 95,
+          resetAtMs: NOW + 6 * HOUR,
+          periodHours: 168,
+        },
+      ],
+    };
+    const pools = buildPools(['codex'], [monthlyOnly, weeklyAccount], NOW);
+    const samples: QuotaLedgerSample[] = [
+      { at: NOW - 2 * HOUR, auth: 'codex-1-free.json', provider: 'codex', window: 'monthly', remaining: 40, resets_at: NOW + 4 * HOUR },
+      { at: NOW - 1 * HOUR, auth: 'codex-1-free.json', provider: 'codex', window: 'monthly', remaining: 20, resets_at: NOW + 4 * HOUR },
+      { at: NOW, auth: 'codex-1-free.json', provider: 'codex', window: 'monthly', remaining: 0, resets_at: NOW + 4 * HOUR },
+      { at: NOW - 2 * HOUR, auth: 'codex-2-promax.json', provider: 'codex', window: 'weekly', remaining: 99, resets_at: NOW + 6 * HOUR },
+      { at: NOW - 1 * HOUR, auth: 'codex-2-promax.json', provider: 'codex', window: 'weekly', remaining: 97, resets_at: NOW + 6 * HOUR },
+      { at: NOW, auth: 'codex-2-promax.json', provider: 'codex', window: 'weekly', remaining: 95, resets_at: NOW + 6 * HOUR },
+    ];
+    const headline = pools[0].headline!;
+    const filter = {
+      provider: pools[0].provider,
+      window: headline.id,
+      auths: headline.members.map((member) => member.auth),
+    };
+    expect(poolHistory(samples, filter, NOW - 2 * HOUR, NOW, HOUR).map((point) => point.value)).toEqual([99, 97, 95]);
+    expect(averageDrain(samples, filter, NOW, 6 * HOUR)).toBeCloseTo(2, 5);
+
+    const previousWindow = globalThis.window;
+    const store = new Map<string, string>([
+      ['quotaPage.ledgerPreferences', JSON.stringify({ pulseExpanded: 'codex' })],
+    ]);
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        localStorage: {
+          getItem: (key: string) => store.get(key) ?? null,
+          setItem: (key: string, value: string) => store.set(key, value),
+          removeItem: (key: string) => store.delete(key),
+        },
+      },
+    });
+    const localI18n = createInstance();
+    localI18n.use(initReactI18next).init({
+      lng: 'en',
+      resources: { en: { translation: enTranslations } },
+      initImmediate: false,
+    });
+    try {
+      const html = renderToStaticMarkup(
+        createElement(
+          I18nextProvider,
+          { i18n: localI18n },
+          createElement(QuotaPulse, {
+            pools,
+            samples,
+            ledgerStatus: 'ready',
+            nowMs: NOW,
+            resolvedTheme: 'dark',
+          })
+        )
+      );
+      expect(html).toContain('95%');
+      expect(html).toContain('/ 100% remaining');
+      expect(html).toContain('~2.0% per hour');
+      expect(html).toContain('aria-expanded="true"');
+      expect(html).toContain('Remaining');
+      expect(html).toContain('Projected');
+      expect(html).not.toContain('Monthly limit');
+      expect(html).not.toContain('20.0% per hour');
+    } finally {
+      Object.defineProperty(globalThis, 'window', {
+        configurable: true,
+        value: previousWindow,
+      });
+    }
+  });
   test('sums credentials at each step, treats a passed reset as full and stale samples as gaps', () => {
     const samples = [sample('a', 3, 50), sample('b', 3, 20, NOW - 1.5 * HOUR), sample('a', 1, 40)];
     const points = poolHistory(samples, claudeFilter(['a', 'b']), NOW - 2 * HOUR, NOW, HOUR);
