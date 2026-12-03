@@ -1,5 +1,9 @@
 import { describe, expect, test } from 'bun:test';
-import type { TFunction } from 'i18next';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { createInstance, type TFunction } from 'i18next';
+import { I18nextProvider } from 'react-i18next';
+import enTranslations from '@/i18n/locales/en.json';
 import {
   averageDrain,
   forecastPool,
@@ -11,6 +15,9 @@ import {
 import { rateCeiling } from '@/features/quota/ledger/chartScale';
 import { backInMs, headlineLimitId, quotaLimits } from '@/features/quota/ledger/limits';
 import { buildPools } from '@/features/quota/ledger/pools';
+import { writeLedgerPreference } from '@/features/quota/ledger/preferences';
+import { QuotaLedger } from '@/features/quota/ledger/QuotaLedger';
+import { QuotaPulse } from '@/features/quota/ledger/QuotaPulse';
 
 const HOUR = 3_600_000;
 const NOW = Date.parse('2099-01-05T12:00:00Z');
@@ -97,6 +104,21 @@ describe('quota limits', () => {
     expect(headlineLimitId('kimi', [limits[0], limits[2]])).toBe('seven-day-fable');
   });
 
+  test('ignores an unmeasurable preferred headline window when another limit has usage', () => {
+    expect(
+      headlineLimitId('codex', [
+        { id: 'weekly', label: 'Weekly limit', remaining: null, resetAtMs: null, periodHours: 168 },
+        {
+          id: 'monthly',
+          label: 'Monthly limit',
+          remaining: 40,
+          resetAtMs: NOW + 10 * HOUR,
+          periodHours: 720,
+        },
+      ])
+    ).toBe('monthly');
+  });
+
   test('an exhausted credential is back when its last empty window resets', () => {
     expect(backInMs(quotaLimits('claude', claudeState, t))).toBe(NOW + 10 * HOUR);
     expect(
@@ -133,9 +155,285 @@ describe('quota pools', () => {
       nextResetMs: NOW + 2 * HOUR,
     });
   });
+
+  test('prefers the provider headline across the whole pool even when a monthly-only credential sorts first', () => {
+    const monthlyOnly = {
+      provider: 'codex' as const,
+      auth: 'codex-1-free.json',
+      limits: [
+        {
+          id: 'monthly',
+          label: 'Monthly limit',
+          remaining: 0,
+          resetAtMs: NOW + 4 * HOUR,
+          periodHours: 720,
+        },
+      ],
+    };
+    const weeklyAccount = {
+      provider: 'codex' as const,
+      auth: 'codex-2-promax.json',
+      limits: [
+        {
+          id: 'weekly',
+          label: 'Weekly limit',
+          remaining: 99,
+          resetAtMs: NOW + 6 * HOUR,
+          periodHours: 168,
+        },
+      ],
+    };
+
+    for (const credentials of [
+      [monthlyOnly, weeklyAccount],
+      [weeklyAccount, monthlyOnly],
+    ]) {
+      const [pool] = buildPools(['codex'], credentials, NOW);
+      expect(pool.headline).toMatchObject({
+        id: 'weekly',
+        label: 'Weekly limit',
+        remaining: 99,
+        capacity: 100,
+        nextResetMs: NOW + 6 * HOUR,
+      });
+      expect(pool.others).toEqual([
+        expect.objectContaining({
+          id: 'monthly',
+          label: 'Monthly limit',
+          remaining: 0,
+          capacity: 100,
+        }),
+      ]);
+    }
+  });
+
+  test('falls back to the longest measurable window across later credentials when no preferred headline exists', () => {
+    const shortWindow = {
+      provider: 'codex' as const,
+      auth: 'codex-1-short.json',
+      limits: [
+        {
+          id: 'five-hour',
+          label: '5-hour limit',
+          remaining: 80,
+          resetAtMs: NOW + 2 * HOUR,
+          periodHours: 5,
+        },
+      ],
+    };
+    const longWindow = {
+      provider: 'codex' as const,
+      auth: 'codex-2-long.json',
+      limits: [
+        {
+          id: 'monthly',
+          label: 'Monthly limit',
+          remaining: 40,
+          resetAtMs: NOW + 20 * HOUR,
+          periodHours: 720,
+        },
+      ],
+    };
+
+    for (const credentials of [
+      [shortWindow, longWindow],
+      [longWindow, shortWindow],
+    ]) {
+      const [pool] = buildPools(['codex'], credentials, NOW);
+      expect(pool.headline).toMatchObject({
+        id: 'monthly',
+        label: 'Monthly limit',
+        remaining: 40,
+        capacity: 100,
+      });
+      expect(pool.others).toEqual([
+        expect.objectContaining({
+          id: 'five-hour',
+          remaining: 80,
+          capacity: 100,
+        }),
+      ]);
+    }
+  });
 });
 
 describe('pool history', () => {
+  test('QuotaPulse displays the stored weekly history and drain rate instead of monthly samples in a mixed Codex pool', () => {
+    const monthlyOnly = {
+      provider: 'codex' as const,
+      auth: 'codex-1-free.json',
+      limits: [
+        {
+          id: 'monthly',
+          label: 'Monthly limit',
+          remaining: 0,
+          resetAtMs: NOW + 4 * HOUR,
+          periodHours: 720,
+        },
+      ],
+    };
+    const weeklyAccount = {
+      provider: 'codex' as const,
+      auth: 'codex-2-promax.json',
+      limits: [
+        {
+          id: 'weekly',
+          label: 'Weekly limit',
+          remaining: 95,
+          resetAtMs: NOW + 6 * HOUR,
+          periodHours: 168,
+        },
+      ],
+    };
+    const pools = buildPools(['codex'], [monthlyOnly, weeklyAccount], NOW);
+    const samples: QuotaLedgerSample[] = [
+      { at: NOW - 2 * HOUR, auth: 'codex-1-free.json', provider: 'codex', window: 'monthly', remaining: 40, resets_at: NOW + 4 * HOUR },
+      { at: NOW - 1 * HOUR, auth: 'codex-1-free.json', provider: 'codex', window: 'monthly', remaining: 20, resets_at: NOW + 4 * HOUR },
+      { at: NOW, auth: 'codex-1-free.json', provider: 'codex', window: 'monthly', remaining: 0, resets_at: NOW + 4 * HOUR },
+      { at: NOW - 2 * HOUR, auth: 'codex-2-promax.json', provider: 'codex', window: 'weekly', remaining: 99, resets_at: NOW + 6 * HOUR },
+      { at: NOW - 1 * HOUR, auth: 'codex-2-promax.json', provider: 'codex', window: 'weekly', remaining: 97, resets_at: NOW + 6 * HOUR },
+      { at: NOW, auth: 'codex-2-promax.json', provider: 'codex', window: 'weekly', remaining: 95, resets_at: NOW + 6 * HOUR },
+    ];
+    const headline = pools[0].headline!;
+    const filter = {
+      provider: pools[0].provider,
+      window: headline.id,
+      auths: headline.members.map((member) => member.auth),
+    };
+    expect(poolHistory(samples, filter, NOW - 2 * HOUR, NOW, HOUR).map((point) => point.value)).toEqual([99, 97, 95]);
+    expect(averageDrain(samples, filter, NOW, 6 * HOUR)).toBeCloseTo(2, 5);
+
+    const previousWindow = globalThis.window;
+    const store = new Map<string, string>();
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        localStorage: {
+          getItem: (key: string) => store.get(key) ?? null,
+          setItem: (key: string, value: string) => store.set(key, value),
+          removeItem: (key: string) => store.delete(key),
+        },
+      },
+    });
+    writeLedgerPreference('pulseExpanded', 'codex');
+    const localI18n = createInstance();
+    localI18n.init({
+      lng: 'en',
+      resources: { en: { translation: enTranslations } },
+      initImmediate: false,
+    });
+    try {
+      const renderPulse = (ledgerSamples: QuotaLedgerSample[]) =>
+        renderToStaticMarkup(
+          createElement(
+            I18nextProvider,
+            { i18n: localI18n },
+            createElement(QuotaPulse, {
+              pools,
+              samples: ledgerSamples,
+              ledgerStatus: 'ready',
+              nowMs: NOW,
+              resolvedTheme: 'dark',
+            })
+          )
+        );
+      const html = renderPulse(samples);
+      expect(html).toContain('95%');
+      expect(html).toContain('/ 100% remaining');
+      expect(html).toContain('~2.0% per hour');
+      expect(html).toContain('aria-expanded="true"');
+      expect(html).toContain('Remaining quota over time: 95% of 100% now');
+      expect(html).not.toContain('Monthly limit');
+      expect(html).not.toContain('20.0% per hour');
+
+      const withChangedMonthly = samples.map((entry) =>
+        entry.window === 'monthly' ? { ...entry, remaining: Math.min(100, entry.remaining * 2) } : entry
+      );
+      expect(renderPulse(withChangedMonthly)).toBe(html);
+
+      const withFasterWeekly = samples.map((entry) =>
+        entry.window === 'weekly' && entry.at === NOW - 2 * HOUR
+          ? { ...entry, remaining: 100 }
+          : entry.window === 'weekly' && entry.at === NOW - 1 * HOUR
+            ? { ...entry, remaining: 98 }
+            : entry
+      );
+      const fasterHtml = renderPulse(withFasterWeekly);
+      expect(fasterHtml).toContain('~2.5% per hour');
+      expect(fasterHtml).not.toBe(html);
+    } finally {
+      Object.defineProperty(globalThis, 'window', {
+        configurable: true,
+        value: previousWindow,
+      });
+    }
+  });
+
+  test('QuotaLedger orders a measurable fallback limit ahead of an unmeasurable preferred headline window', () => {
+    const localI18n = createInstance();
+    localI18n.init({
+      lng: 'en',
+      resources: { en: { translation: enTranslations } },
+      initImmediate: false,
+    });
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nextProvider,
+        { i18n: localI18n },
+        createElement(QuotaLedger, {
+          groups: [
+            {
+              provider: 'codex',
+              rows: [
+                {
+                  entry: {
+                    file: { name: 'codex-partial.json', provider: 'codex', type: 'codex' },
+                    type: 'codex',
+                  },
+                  quota: { status: 'success', windows: [] },
+                  limits: [
+                    {
+                      id: 'weekly',
+                      label: 'Weekly limit',
+                      remaining: null,
+                      resetAtMs: NOW + 6 * HOUR,
+                      periodHours: 168,
+                    },
+                    {
+                      id: 'five-hour',
+                      label: '5-hour limit',
+                      remaining: 80,
+                      resetAtMs: NOW + 2 * HOUR,
+                      periodHours: 5,
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+          nowMs: NOW,
+          showEmails: false,
+          canUseActions: false,
+          resettingName: null,
+          resolvedTheme: 'dark',
+          onRefresh: () => {},
+          onReset: () => {},
+        })
+      )
+    );
+    const visibleText = html.replace(/<[^>]+>/g, '\n');
+    const tokens = visibleText
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const fiveHourIndex = tokens.indexOf('5-hour limit');
+    const weeklyIndex = tokens.indexOf('Weekly limit');
+    expect(fiveHourIndex).toBeGreaterThan(-1);
+    expect(weeklyIndex).toBeGreaterThan(-1);
+    expect(fiveHourIndex).toBeLessThan(weeklyIndex);
+    expect(tokens[fiveHourIndex + 1]).toBe('80%');
+    expect(tokens[weeklyIndex + 1]).toBe('--');
+  });
   test('sums credentials at each step, treats a passed reset as full and stale samples as gaps', () => {
     const samples = [sample('a', 3, 50), sample('b', 3, 20, NOW - 1.5 * HOUR), sample('a', 1, 40)];
     const points = poolHistory(samples, claudeFilter(['a', 'b']), NOW - 2 * HOUR, NOW, HOUR);
