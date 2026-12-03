@@ -181,10 +181,10 @@ export function headlineLimitId(
   provider: QuotaProviderType,
   limits: readonly QuotaLimit[]
 ): string | null {
-  const preferred = HEADLINE_LIMIT_IDS[provider];
-  if (preferred && limits.some((limit) => limit.id === preferred)) return preferred;
   const measurable = limits.filter((limit) => limit.remaining !== null);
   if (measurable.length === 0) return null;
+  const preferred = HEADLINE_LIMIT_IDS[provider];
+  if (preferred && measurable.some((limit) => limit.id === preferred)) return preferred;
   return measurable.reduce((longest, limit) =>
     (limit.periodHours ?? 0) > (longest.periodHours ?? 0) ? limit : longest
   ).id;

@@ -83,10 +83,10 @@ function buildPool(
     }
   }
 
-  const headlineId =
-    loaded
-      .map((credential) => headlineLimitId(provider, credential.limits))
-      .find((id): id is string => id !== null && membersById.has(id)) ?? null;
+  const headlineId = headlineLimitId(
+    provider,
+    loaded.flatMap((credential) => credential.limits)
+  );
   const limits = order.map((id) => poolLimit(id, labels.get(id)!, membersById.get(id)!, nowMs));
 
   return {

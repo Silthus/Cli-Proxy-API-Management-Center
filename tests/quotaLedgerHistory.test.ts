@@ -97,6 +97,21 @@ describe('quota limits', () => {
     expect(headlineLimitId('kimi', [limits[0], limits[2]])).toBe('seven-day-fable');
   });
 
+  test('ignores an unmeasurable preferred headline window when another limit has usage', () => {
+    expect(
+      headlineLimitId('codex', [
+        { id: 'weekly', label: 'Weekly limit', remaining: null, resetAtMs: null, periodHours: 168 },
+        {
+          id: 'monthly',
+          label: 'Monthly limit',
+          remaining: 40,
+          resetAtMs: NOW + 10 * HOUR,
+          periodHours: 720,
+        },
+      ])
+    ).toBe('monthly');
+  });
+
   test('an exhausted credential is back when its last empty window resets', () => {
     expect(backInMs(quotaLimits('claude', claudeState, t))).toBe(NOW + 10 * HOUR);
     expect(
@@ -132,6 +147,57 @@ describe('quota pools', () => {
       capacity: 200,
       nextResetMs: NOW + 2 * HOUR,
     });
+  });
+
+  test('prefers the provider headline across the whole pool even when a monthly-only credential sorts first', () => {
+    const monthlyOnly = {
+      provider: 'codex' as const,
+      auth: 'codex-1-free.json',
+      limits: [
+        {
+          id: 'monthly',
+          label: 'Monthly limit',
+          remaining: 0,
+          resetAtMs: NOW + 4 * HOUR,
+          periodHours: 720,
+        },
+      ],
+    };
+    const weeklyAccount = {
+      provider: 'codex' as const,
+      auth: 'codex-2-promax.json',
+      limits: [
+        {
+          id: 'weekly',
+          label: 'Weekly limit',
+          remaining: 99,
+          resetAtMs: NOW + 6 * HOUR,
+          periodHours: 168,
+        },
+      ],
+    };
+
+    for (const credentials of [
+      [monthlyOnly, weeklyAccount],
+      [weeklyAccount, monthlyOnly],
+    ]) {
+      const [pool] = buildPools(['codex'], credentials, NOW);
+      expect(pool.headline).toMatchObject({
+        id: 'weekly',
+        label: 'Weekly limit',
+        remaining: 99,
+        capacity: 100,
+        nextResetMs: NOW + 6 * HOUR,
+      });
+      expect(pool.others).toEqual([
+        expect.objectContaining({
+          id: 'monthly',
+          label: 'Monthly limit',
+          remaining: 0,
+          capacity: 100,
+        }),
+      ]);
+    }
   });
 });
 
